@@ -1,6 +1,8 @@
 import cv2
 import numpy as np
 
+EDGE_MARGIN_PX = 20
+
 def preprocess_image(image_bgr):
     """
     Step 1: Resize and color normalize
@@ -44,9 +46,12 @@ def perspective_correction(image_resized, shelf_lines):
         [x_max, y_max], [x_min, y_max]
     ])
     
+    # Leave a margin so the outermost shelf edges stay inside the frame
+    # and can be detected again after warping.
+    m = EDGE_MARGIN_PX
     dst_points = np.float32([
-        [0, 0], [1280, 0], 
-        [1280, 720], [0, 720]
+        [0, m], [1280, m],
+        [1280, 720 - m], [0, 720 - m]
     ])
     
     M = cv2.getPerspectiveTransform(src_points, dst_points)
