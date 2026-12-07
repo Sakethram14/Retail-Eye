@@ -47,7 +47,8 @@ interface ScanResult {
   cv_results: {
     gaps: Gap[];
     shelf_count: number;
-    annotated_frame: string;
+    annotated_frame: string | null;
+    source?: "opencv" | "opencv+gemini" | "gemini" | "demo";
   };
   agent_summary: string;
   actions_taken: Action[];
@@ -180,69 +181,106 @@ Your decision process MUST follow this exact sequence:
     ];
 
     try {
-      // 1. Run CV Scan Simulation (Frontend message loop)
-      for (let i = 0; i < 7; i++) {
-        setLoadingStep(i);
-        await new Promise(r => setTimeout(r, 600 + Math.random() * 400));
-      }
-
       const apiKey = (process.env as any).GEMINI_API_KEY;
       if (!apiKey) {
         throw new Error("GEMINI_API_KEY is not defined in the environment.");
       }
       const ai = new GoogleGenAI({ apiKey });
 
-      let cv_results;
+      let cv_results: any;
       if (selectedImage) {
-        // Real-time analysis using Gemini Vision
-        const reader = new FileReader();
-        const base64Promise = new Promise<string>((resolve) => {
-          reader.onload = () => {
-            const result = reader.result as string;
-            resolve(result.split(',')[1]);
-          };
+        setLoadingStep(1); // Initializing CV Pipeline
+        const base64Data = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve((reader.result as string).split(',')[1]);
           reader.readAsDataURL(selectedImage);
         });
-        const base64Data = await base64Promise;
 
-        const visionResponse = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
-          contents: {
-            parts: [
-              {
-                text: "Act as a Computer Vision pipeline. Analyze this retail shelf image and identify empty slots (gaps) where products are missing. Return ONLY a JSON object with this structure: { \"gaps\": [ { \"shelf_level\": number (1-4), \"x_position_cm\": number (0-100), \"gap_width_cm\": number, \"expected_sku\": \"string\", \"confidence\": number } ], \"shelf_count\": number }"
+        // 1a. OpenCV pipeline (Hough shelf lines -> perspective correction ->
+        //     Otsu gap detection -> ORB SKU matching), run by retaileye/cv_service.py
+        setLoadingStep(2);
+        let opencv: any = null;
+        try {
+          const form = new FormData();
+          form.append('image', selectedImage);
+          const cvResponse = await fetch('/api/cv-pipeline', { method: 'POST', body: form });
+          if (cvResponse.ok) opencv = await cvResponse.json();
+          else console.warn("OpenCV pipeline unavailable:", await cvResponse.text());
+        } catch (err) {
+          console.warn("OpenCV pipeline unavailable:", err);
+        }
+
+        if (opencv && opencv.shelf_count > 0) {
+          setLoadingStep(6); // SKU identification
+          let gaps = opencv.gaps as Gap[];
+          const unknown = gaps.map((g, i) => ({ ...g, index: i })).filter(g => g.expected_sku === "UNKNOWN");
+
+          // 1b. OpenCV knows WHERE the gaps are; without reference product photos it
+          //     cannot tell WHAT is missing, so Gemini names the product for those gaps.
+          if (unknown.length > 0) {
+            const inventory = await fetch('/api/inventory').then(r => r.json()).catch(() => ({ stores: [] }));
+            const skuIds = (inventory.stores?.[0]?.inventory || []).map((item: any) => item.sku_id);
+            const labelResponse = await ai.models.generateContent({
+              model: "gemini-3-flash-preview",
+              contents: {
+                parts: [
+                  {
+                    text: `An OpenCV pipeline found these empty slots on the shelf in this image (shelf_level counts from the top, x_position_cm from the left edge): ${JSON.stringify(unknown.map(({ index, shelf_level, x_position_cm, gap_width_cm }) => ({ index, shelf_level, x_position_cm, gap_width_cm })))}. For each slot, name the product most likely missing, choosing from these SKUs: ${JSON.stringify(skuIds)}. Return ONLY JSON: { "labels": [ { "index": number, "expected_sku": "string", "confidence": number } ] }`
+                  },
+                  { inlineData: { data: base64Data, mimeType: selectedImage.type } }
+                ]
               },
-              {
-                inlineData: {
-                  data: base64Data,
-                  mimeType: selectedImage.type
-                }
-              }
-            ]
-          },
-          config: {
-            responseMimeType: "application/json"
+              config: { responseMimeType: "application/json" }
+            });
+            const labels = JSON.parse(labelResponse.text || "{}").labels || [];
+            gaps = gaps.map((g, i) => {
+              const label = labels.find((l: any) => l.index === i);
+              return label ? { ...g, expected_sku: label.expected_sku, confidence: label.confidence } : g;
+            });
           }
-        });
 
-        const visionJson = JSON.parse(visionResponse.text || "{}");
-        cv_results = {
-          ...visionJson,
-          annotated_frame: `data:${selectedImage.type};base64,${base64Data}`
-        };
+          cv_results = {
+            gaps,
+            shelf_count: opencv.shelf_count,
+            annotated_frame: opencv.annotated_frame,
+            source: unknown.length > 0 ? "opencv+gemini" : "opencv"
+          };
+        } else {
+          // 1c. Fallback: the OpenCV service is not running or found no shelves,
+          //     so ask Gemini vision to find the gaps directly.
+          setLoadingStep(5);
+          const visionResponse = await ai.models.generateContent({
+            model: "gemini-3-flash-preview",
+            contents: {
+              parts: [
+                {
+                  text: "Analyze this retail shelf image and identify empty slots (gaps) where products are missing. Return ONLY a JSON object with this structure: { \"gaps\": [ { \"shelf_level\": number (1-4), \"x_position_cm\": number (0-100), \"gap_width_cm\": number, \"expected_sku\": \"string\", \"confidence\": number } ], \"shelf_count\": number }"
+                },
+                { inlineData: { data: base64Data, mimeType: selectedImage.type } }
+              ]
+            },
+            config: { responseMimeType: "application/json" }
+          });
+          cv_results = {
+            ...JSON.parse(visionResponse.text || "{}"),
+            annotated_frame: `data:${selectedImage.type};base64,${base64Data}`,
+            source: "gemini"
+          };
+        }
       } else {
-        // Fallback for demo
+        // No image selected: demo data so the agent workflow can still be shown
         cv_results = {
           gaps: [
             { shelf_level: 1, x_position_cm: 45.2, gap_width_cm: 12.0, expected_sku: "COKE_330_6P", confidence: 0.92 },
             { shelf_level: 2, x_position_cm: 12.5, gap_width_cm: 15.0, expected_sku: "LAYS_150G", confidence: 0.88 }
           ],
           shelf_count: 4,
-          annotated_frame: null
+          annotated_frame: null,
+          source: "demo"
         };
       }
 
-      setLoadingStep(7); // "Executing Logic" stage
+      setLoadingStep(7); // Gemini Agent Handoff
 
       // 2. Initialize Agent with Vision results
       const chat = ai.chats.create({
@@ -516,20 +554,21 @@ Your decision process MUST follow this exact sequence:
                         <Card className="bg-white border-slate-200 shadow-2xl rounded-2xl overflow-hidden p-0 border-none ring-1 ring-slate-100 h-[520px] flex flex-col">
                           <div className="px-6 h-14 bg-slate-50 border-b border-slate-200 flex items-center justify-between shrink-0">
                             <span className="text-[11px] font-black text-slate-800 uppercase tracking-widest">Vision Pipeline Output</span>
-                            <Badge className="bg-indigo-600 text-white font-black text-[9px] tracking-widest">HOUGH: OK</Badge>
+                            <Badge className="bg-indigo-600 text-white font-black text-[9px] tracking-widest">
+                              {({ "opencv": "OPENCV", "opencv+gemini": "OPENCV + GEMINI LABELS", "gemini": "GEMINI VISION (FALLBACK)", "demo": "DEMO DATA" } as Record<string, string>)[scanResult.cv_results?.source || "demo"]}
+                            </Badge>
                           </div>
                           <div className="flex-1 bg-black relative overflow-hidden flex items-center justify-center">
                             <img 
                               src={scanResult.cv_results?.annotated_frame || "https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&q=80&w=1280&h=720"} 
                               alt="Pipeline view" 
-                              className="w-full h-full object-cover opacity-50 grayscale contrast-125" 
+                              className={scanResult.cv_results?.source?.startsWith("opencv")
+                                ? "w-full h-full object-contain"
+                                : "w-full h-full object-cover opacity-50 grayscale contrast-125"}
                             />
-                            <div className="absolute inset-0 pointer-events-none">
-                              <div className="absolute w-full h-[1px] bg-red-500 top-1/4 shadow-[0_0_15px_rgba(239,68,68,1)]"></div>
-                              <div className="absolute w-full h-[1px] bg-red-500 top-2/4 shadow-[0_0_15px_rgba(239,68,68,1)]"></div>
-                              <div className="absolute w-full h-[1px] bg-red-500 top-3/4 shadow-[0_0_15px_rgba(239,68,68,1)]"></div>
-                            </div>
-                            {scanResult.cv_results?.gaps?.map((gap, i) => (
+                            {/* OpenCV results already have the gap boxes drawn into the frame;
+                                for Gemini-only results draw approximate boxes on top. */}
+                            {!scanResult.cv_results?.source?.startsWith("opencv") && scanResult.cv_results?.gaps?.map((gap, i) => (
                               <div 
                                 key={i}
                                 className="absolute border-2 border-red-500 bg-red-500/20 shadow-[0_0_25px_rgba(239,68,68,0.4)] flex flex-col items-center justify-center"
@@ -544,14 +583,14 @@ Your decision process MUST follow this exact sequence:
                               </div>
                             ))}
                         <div className="absolute bottom-6 left-6 font-mono text-[9px] text-emerald-400 bg-black/80 p-4 border border-white/10 backdrop-blur-xl rounded-xl uppercase tracking-widest leading-relaxed">
-                          Homography Correction: 0.982s<br/>Perspective: D-Skew Complete<br/>ORB Mapping... [OK]
+                          Shelves detected: {scanResult.cv_results?.shelf_count ?? 0}<br/>Gaps found: {scanResult.cv_results?.gaps?.length ?? 0}<br/>Source: {scanResult.cv_results?.source || "demo"}
                         </div>
                       </div>
                     </Card>
 
                     <Card className="bg-white border-slate-200 p-8 shadow-xl rounded-2xl flex flex-col border-none ring-1 ring-slate-100">
                       <div className="flex justify-between items-center mb-8">
-                        <h4 className="text-[11px] font-black text-slate-400 uppercase tracking-widest">Arize Monitoring</h4>
+                        <h4 className="text-[11px] font-black text-slate-400 uppercase tracking-widest">Arize Monitoring (demo data)</h4>
                         <Badge className="bg-emerald-50 text-emerald-700 border-none font-black text-[10px]">STABLE</Badge>
                       </div>
                       <div className="flex justify-between items-end h-20 gap-2">

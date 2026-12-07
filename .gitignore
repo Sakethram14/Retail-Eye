@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Node
+node_modules/
+dist/
+
+# Uploaded images and local secrets
+retaileye/uploads/
+.env
+.env.*
+!.env.example
