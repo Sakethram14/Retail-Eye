@@ -170,6 +170,32 @@ app.post("/api/cv-scan", upload.single('image'), (req, res) => {
     }
 });
 
+// Runs the OpenCV pipeline (retaileye/cv_service.py) on an uploaded image.
+// Start that service with: cd retaileye && uvicorn cv_service:app --port 8001
+const CV_SERVICE_URL = process.env.CV_SERVICE_URL || "http://localhost:8001";
+
+app.post("/api/cv-pipeline", upload.single('image'), async (req, res) => {
+    if (!req.file) {
+        res.status(400).json({ error: "No image uploaded" });
+        return;
+    }
+    try {
+        const bytes = fs.readFileSync(req.file.path);
+        const form = new FormData();
+        form.append("image", new Blob([bytes], { type: req.file.mimetype }), req.file.originalname);
+        const cvResponse = await fetch(`${CV_SERVICE_URL}/analyze`, { method: "POST", body: form });
+        if (!cvResponse.ok) {
+            res.status(502).json({ error: `CV service returned ${cvResponse.status}` });
+            return;
+        }
+        res.json(await cvResponse.json());
+    } catch (error: any) {
+        res.status(503).json({ error: "CV service unavailable", detail: error.message });
+    } finally {
+        fs.unlink(req.file.path, () => {});
+    }
+});
+
 app.post("/api/execute-tool", (req, res) => {
     const { name, args } = req.body;
     const handler = (toolHandlers as any)[name];
