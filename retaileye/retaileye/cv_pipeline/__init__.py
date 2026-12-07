@@ -1,3 +1,5 @@
+import cv2
+
 from .preprocessor import preprocess_image, perspective_correction
 from .shelf_detector import detect_shelf_levels
 from .gap_detector import segment_shelf_regions, detect_gaps
@@ -17,8 +19,13 @@ def process_shelf_image(image_bgr, planogram_db):
     # Step 3: Perspective correction
     img_warped = perspective_correction(img_resized, shelf_lines)
     
+    # Shelf edges move when the image is warped, so find them again in the
+    # corrected image before cutting it into per-shelf strips.
+    warped_blur = cv2.GaussianBlur(cv2.cvtColor(img_warped, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    warped_lines = detect_shelf_levels(warped_blur) or shelf_lines
+
     # Step 4: Segmentation
-    shelf_strips = segment_shelf_regions(img_warped, shelf_lines)
+    shelf_strips = segment_shelf_regions(img_warped, warped_lines)
     
     # Step 5: Gap detection
     gaps = detect_gaps(shelf_strips)
@@ -32,5 +39,5 @@ def process_shelf_image(image_bgr, planogram_db):
     return {
         'gaps': gaps_with_sku,
         'annotated_frame': annotated_frame,
-        'shelf_count': len(shelf_lines)
+        'shelf_count': len(shelf_strips)  # shelves = spaces between detected shelf edges
     }

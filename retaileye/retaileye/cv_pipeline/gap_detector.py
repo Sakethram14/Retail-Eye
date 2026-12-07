@@ -2,6 +2,8 @@ import cv2
 import numpy as np
 
 GSD_CM_PER_PIXEL = 0.1 # Example: 1 pixel = 1mm (0.1cm)
+EDGE_MARGIN_PX = 15    # skip the shelf edge itself
+MIN_PRODUCT_PX = 15    # ignore specks narrower than this
 
 def segment_shelf_regions(img_warped, shelf_lines):
     """
@@ -14,17 +16,22 @@ def segment_shelf_regions(img_warped, shelf_lines):
     y_coords = sorted(list(set([(l[0][1] + l[0][3]) // 2 for l in shelf_lines])))
     
     for i in range(len(y_coords) - 1):
-        y_top = y_coords[i]
-        y_bottom = y_coords[i+1]
-        
-        # Buffer the Y coordinates to capture the shelf content
-        strip = img_warped[max(0, y_top-100):min(720, y_bottom), 0:1280]
+        # Products stand on the lower shelf edge, so a shelf's contents lie
+        # between this edge and the next one. Skip a small margin so the
+        # bright shelf edge itself is not detected as a product.
+        y_top = y_coords[i] + EDGE_MARGIN_PX
+        y_bottom = y_coords[i + 1] - 2
+        if y_bottom - y_top < 20:
+            continue
+
+        strip = img_warped[y_top:y_bottom, 0:1280]
         shelf_strips.append({
-            'strip': strip, 
-            'shelf_level': i,
-            'y_offset': max(0, y_top-100)
+            'strip': strip,
+            'shelf_level': len(shelf_strips),
+            'y_offset': y_top,
+            'height': y_bottom - y_top
         })
-        
+
     return shelf_strips
 
 def detect_gaps(shelf_strips):
@@ -48,20 +55,31 @@ def detect_gaps(shelf_strips):
         # Assuming product faces are brighter than gap background
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         
-        # Sort contours left to right
-        contours = sorted(contours, key=lambda c: cv2.boundingRect(c)[0])
-        
+        # Keep product-sized blobs only, sorted left to right
+        boxes = [cv2.boundingRect(c) for c in contours]
+        strip_width = strip.shape[1]
+        boxes = sorted(
+            [b for b in boxes if MIN_PRODUCT_PX <= b[2] < 0.5 * strip_width],  # drop specks and shelf edges
+            key=lambda b: b[0],
+        )
+        if len(boxes) < 2:
+            continue
+
+        # A gap is an empty slot only if it is wide compared with a product;
+        # normal spacing between neighbouring products is ignored.
+        median_width = float(np.median([b[2] for b in boxes]))
+        min_gap_px = max(20, 0.5 * median_width)
+
         strip_gaps = []
-        for i in range(len(contours) - 1):
-            x1, y1, w1, h1 = cv2.boundingRect(contours[i])
-            x2, y2, w2, h2 = cv2.boundingRect(contours[i+1])
-            
+        for i in range(len(boxes) - 1):
+            x1, y1, w1, h1 = boxes[i]
+            x2, y2, w2, h2 = boxes[i + 1]
+
             gap_start = x1 + w1
             gap_end = x2
             gap_width_px = gap_end - gap_start
-            
-            # Filter noise (small gaps)
-            if gap_width_px > 20: 
+
+            if gap_width_px > min_gap_px:
                 gap_center_x = (gap_start + gap_end) / 2
                 strip_gaps.append({
                     'shelf_level': strip_info['shelf_level'],
@@ -70,9 +88,10 @@ def detect_gaps(shelf_strips):
                     'width_px': gap_width_px,
                     'width_cm': gap_width_px * GSD_CM_PER_PIXEL,
                     'x_position_cm': gap_center_x * GSD_CM_PER_PIXEL,
-                    'y_offset': strip_info['y_offset']
+                    'y_offset': strip_info['y_offset'],
+                    'height': strip_info['height']
                 })
-        
+
         all_gaps.extend(strip_gaps)
         
     return all_gaps
